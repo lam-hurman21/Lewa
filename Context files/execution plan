@@ -1,0 +1,191 @@
+MVP: Chat-Driven Alert Triage & Patrol Suggestion
+
+One-line: a chat UI (LLM frontend) backed by a small LangGraph agent that reads EarthRanger alerts/events/observations, answers natural-language queries about what’s happening, triages/filters incidents, and — with human approval in the chat — generates patrol recommendations (posted to EarthRanger). Fast to build, high operational impact, and fully interactive via chat.
+
+Why this is fastest → high impact
+
+Fast integration surface: EarthRanger exposes straightforward REST endpoints for alerts, events, observations and patrol creation (read + write) so a prototype can be built without hardware changes.
+
+LangGraph speeds iteration: use create_react_agent for immediate chat/Tool loop UX, then move to a small custom StateGraph when you need more control — provides streaming outputs suitable for a chat UI, checkpointing for conversation history, and built-in human-in-the-loop interrupts.
+
+High operational ROI: triage reduces wasted patrols by surfacing corroborated incidents and lets rangers act promptly with auditable approvals. (LangGraph supports auditable threads / checkpoints).
+
+Product scope (MVP)
+
+User personas: ranger, manager, dispatcher.
+
+Core features (MVP):
+
+Chat query: “What alerts in Region X in last 6 hours?” ➜ LLM answers with ranked list + map links. (read only).
+
+Triage command: “Show high-priority alerts unassigned” ➜ agent filters by risk signals (alert type, recency, corroborating observations).
+
+Suggest patrols: “Recommend patrol to investigate alert #123” ➜ agent drafts a patrol (segments/objective/resources) and shows in chat.
+
+HITL approve + dispatch: manager types Approve in chat → agent posts patrol to EarthRanger POST /api/v1.0/activity/patrols/ and attaches notes/files. (requires explicit approval interrupt).
+
+Persisted conversational history (threaded): each chat session is a LangGraph thread (checkpointed) so context, edits, and approval records are auditable.
+
+Required EarthRanger endpoints (MVP)
+
+Use these read/write endpoints from the API doc:
+
+Read
+
+Alerts list: GET /api/v1.0/activity/alerts/ (paging / filters).
+
+Alert detail: GET /api/v1.0/activity/alert/{id}/.
+
+Events: GET /api/v1.0/activity/events/ with bbox, state, include_updates, include_notes.
+
+Observations: GET /api/v1.0/observations/ with use_cursor, bbox, created_after, include_details.
+
+Write
+
+Create patrols: POST /api/v1.0/activity/patrols/ (follow with patrol_segments, files, notes as needed).
+
+(See EarthRanger YAML for query params and schema examples).
+
+LangGraph design for MVP (concrete documentation)
+Overall pattern
+
+Start with create_react_agent to prototype chat + tools quickly (fastest). Move to a minimal StateGraph if you need robust control or subgraphs. Use streaming in updates mode for operational UI. Use an InMemory or AsyncSqlite saver for dev and Postgres in production. Always pass thread_id = chat session id.
+
+Minimal State schema (TypedDict / Pydantic)
+from typing import List, Optional
+from pydantic import BaseModel
+
+class AlertSummary(BaseModel):
+    id: int
+    alert_name: str
+    alert_time: str
+    lat: float
+    lng: float
+    confidence: Optional[float]
+
+class ChatState(BaseModel):
+    thread_id: str
+    user_id: str
+    region_slug: Optional[str]
+    messages: List[dict]  # chat messages channel (reducer)
+    recent_alerts: List[AlertSummary]
+    selected_alert: Optional[AlertSummary]
+    recommended_patrol: Optional[dict]  # draft patrol JSON to post
+    human_decision: Optional[str]  # approve/reject/edit
+
+
+(Keep shape minimal — reducers for messages and recent_alerts). LangGraph recommends TypedDict/Pydantic and reducers for list channels.
+
+Node topology (START → nodes → END)
+
+ingest_alerts — call EarthRanger alerts API for region_slug, populate recent_alerts. (Tool call)
+
+summarize_for_chat — LLM node: converts recent_alerts into concise natural-language bullets for the chat. Use small template/prompts for consistency.
+
+corroborate — optional ToolNode fan-out: call observations/events endpoints and any external tool (satellite or camera classifier stub) and append corroboration metadata to each alert. Use parallel ToolNode + reducer.
+
+plan_patrol — LLM node: produces a patrol draft matching EarthRanger schema (title, segments, objectives, assigned resources). Keep draft in recommended_patrol.
+
+HITL_approval — interrupt_before posting: pause and show draft in chat. Resume only when the user issues Approve/Reject/Edit. (LangGraph supports static/dynamic interrupts).
+
+dispatch — on approve: call POST /api/v1.0/activity/patrols/ and attach notes/files. Write guard/validation node to ensure required fields.
+
+log_audit — append final action and approvals into thread checkpoint (automatically saved by LangGraph checkpointer).
+
+Quick pseudo-code (prototype)
+
+Use create_react_agent(tools=[earthranger_get_alerts_tool, earthranger_get_obs_tool, post_patrol_tool], model=...) for rapid build. Stream responses to the chat UI.
+
+For production, compile StateGraph with nodes above, wire a Postgres checkpointer, and set thread_id = session_id in config.
+
+Chat UX flows (examples)
+1) “What’s happening in Sweetwater Ranch?”
+
+Chat sends query → LangGraph ingest_alerts(region_slug="sweetwater", recent=6h) → summarize_for_chat → reply: list of 3 alerts with brief risk score and “Recommend: Inspect alert #A12 (new, camera trap corroboration).”
+
+2) “Recommend a patrol for alert #A12”
+
+Chat triggers plan_patrol → agent returns draft patrol (title, 2 patrol_segments, objective, ETA) as JSON and human prompt: “Approve to dispatch or edit?”
+
+Manager types Approve → LangGraph dispatch node posts to EarthRanger POST /api/v1.0/activity/patrols/. Checkpoint records approval.
+
+3) “Show me the last 24h observations within 2km of alert #A12”
+
+Agent calls GET /api/v1.0/observations/?bbox=...&created_after=... using EarthRanger filters; returns a table or map link in chat. Use use_cursor=true if dataset large.
+
+Minimal data model to persist (so chat remains interactive)
+
+user_profile (user_id, role, region preferences) — store in LangGraph store.
+
+Per-thread checkpoint (thread_id) capturing messages, recent_alerts, recommended_patrols, approval_history. (Enables resume/time travel).
+
+Security & governance (must-do for MVP)
+
+Credentials: pass EarthRanger API token via runtime context or env vars — never store in state.
+
+Human approval for writes: always require explicit Approve typed by a user with manager role before POST /patrols/. Use LangGraph static interrupt_before on the dispatch node.
+
+Moderation nodes: sanitize user inputs and avoid leaking PII into traces/telemetry. Add a small pre-LLM moderation node if required.
+
+Implementation checklist (fast path)
+
+Build a small backend service (Flask/FastAPI) that hosts:
+
+LangGraph agent (start with create_react_agent and tools) — stream mode updates.
+
+Tools that wrap EarthRanger endpoints (GET alerts, GET observations, POST patrols). Use cached / rate-limited wrappers.
+
+Frontend: simple chat UI (web) to show streamed updates and present approve/edit buttons. Stream updates (preferred for operational UI).
+
+Persistence: InMemory saver for dev; Postgres checkpointer for staging/prod. Ensure thread_id maps to chat session.
+
+Testing: unit test nodes with fake EarthRanger responses. Use LangSmith evaluation for scenario testing.
+
+Deploy: containerize + optional LangGraph Platform / self-host server; set env for keys.
+
+Example API snippets (prototype)
+
+Get recent alerts (pseudo-curl):
+
+curl -s -H "Authorization: Token $ER_TOKEN" \
+ "https://earthranger.example/api/v1.0/activity/alerts/?region=nicepark&page_size=50"
+
+
+(Endpoint details and schema in the provided EarthRanger spec).
+
+Create patrol (prototype payload)
+
+POST /api/v1.0/activity/patrols/
+Authorization: Token $ER_TOKEN
+Content-Type: application/json
+
+{
+  "title": "Investigate Alert A12 - camera corroboration",
+  "region": "sweetwater",
+  "start_time": "2025-10-14T18:00:00Z",
+  "end_time": "2025-10-14T21:00:00Z",
+  "segments": [
+    {"order": 1, "lat": -1.234, "lng": 36.789, "note": "Start near ranger post"},
+    {"order": 2, "lat": -1.240, "lng": 36.795, "note": "Inspect camera location"}
+  ],
+  "notes": [{"note": "Auto-generated patrol from chat; approved by manager_id"}]
+}
+
+
+(Adjust to match EarthRanger patrols schema).
+
+Success metrics (MVP)
+
+Time from alert → recommended patrol (goal: < 15 minutes).
+
+% of dispatched patrols with corroboration (camera/GPS/observation).
+
+Ranger feedback score on usefulness (1–5).
+
+Reduction in false positives / wasted patrols over 30 days.
+
+References
+
+LangGraph design patterns, create_react_agent, StateGraph, checkpointing, HITL and streaming guidance.
+
+EarthRanger API: alerts, events, observations, patrol creation endpoints and query parameters from the uploaded YAML.
